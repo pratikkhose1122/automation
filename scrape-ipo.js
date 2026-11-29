@@ -699,6 +699,14 @@ async function scrapeIPO() {
 
                 // Use the cleaned company name as a stable unique ID (ignoring transient status chips)
                 const { id, companyName, lowerRaw } = buildCleanIpoIdentity(ipo['COMPANY']);
+
+                // Parse incoming fields before dedup so `scrapedDates` is initialized for historical protection
+                const isSME = lowerRaw.includes('sme');
+                const scrapedPricing = parsePrice(ipo['PRICE'], ipo.detailed_info);
+                const scrapedLot = parseLot(ipo['LOT'], ipo.detailed_info);
+                const scrapedFaceValue = parseFaceValue(ipo.detailed_info);
+                const scrapedIssue = parseIssueSize(ipo['ISSUE SIZE'], ipo.detailed_info);
+                const scrapedDates = parseDates(ipo['OPEN – CLOSE'], ipo.detailed_info);
                 
                 // Fetch existing row — with FUZZY DEDUP fallback using pre-fetched cache
                 let existingData = {};
@@ -744,14 +752,6 @@ async function scrapeIPO() {
                                         
                 const newlyExtractedLogo = ipo.detailed_info && ipo.detailed_info.logo_url ? ipo.detailed_info.logo_url : null;
                 const finalLogoUrl = newlyExtractedLogo || existingLogoUrl;
-
-                // Build robust canonical fields merged with existingData
-                const isSME = lowerRaw.includes('sme');
-                const scrapedPricing = parsePrice(ipo['PRICE'], ipo.detailed_info);
-                const scrapedLot = parseLot(ipo['LOT'], ipo.detailed_info);
-                const scrapedFaceValue = parseFaceValue(ipo.detailed_info);
-                const scrapedIssue = parseIssueSize(ipo['ISSUE SIZE'], ipo.detailed_info);
-                const scrapedDates = parseDates(ipo['OPEN – CLOSE'], ipo.detailed_info);
 
                 // Pricing: never downgrade non-zero values to 0
                 const pricing = {
