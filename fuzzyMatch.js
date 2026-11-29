@@ -8,6 +8,8 @@ const GENERIC_INDUSTRY_WORDS = new Set([
     'ltd', 'limited', 'pvt', 'private', 'llc', 'inc', 'corp', 'corporation', 'llp', 'co', 'company',
     // Market & Listing terms
     'ipo', 'sme', 'nse', 'bse', 'mainboard', 'reit', 'invit',
+    // Scraper / status chip noise
+    'tentative', 'date', 'dates', 'price', 'lot',
     // Stopwords
     'the', 'and', 'india', 'indian', 'bharat', 'national', 'group',
     // Generic Sector & Industry Nouns
@@ -40,7 +42,8 @@ function cleanName(name) {
     return name.toLowerCase()
         .replace(/\b(ltd\.?|limited|pvt\.?|private|llc|inc|corp|corporation|llp)\b/gi, '')
         .replace(/\s*-\s*(ipo|sme ipo|sme|bse sme|nse sme)$/gi, '')
-        .replace(/(closing|open|closes)\s+today/gi, '')
+        .replace(/(closing|closes|open)\s+today/gi, '')
+        .replace(/\btentative\b(?:[\s,&-]+(?:\bdates?\b|\bprice\b|\blot\b))*/gi, ' ')
         .replace(/\bnew\b/gi, '')
         .replace(/[^a-z0-9 ]/g, ' ')
         .replace(/\s+/g, ' ')

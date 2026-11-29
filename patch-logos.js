@@ -28,7 +28,12 @@ async function fixLogos() {
     
     for (const link of links) {
         console.log(`Checking ${link}`);
-        await page.goto(link, { waitUntil: 'networkidle2', timeout: 60000 });
+        try {
+            await page.goto(link, { waitUntil: 'networkidle2', timeout: 60000 });
+        } catch (navErr) {
+            console.warn(`Skipping ${link} due to navigation error: ${navErr.message}`);
+            continue;
+        }
         const details = await page.evaluate(() => {
             const companyName = document.querySelector('h1')?.innerText?.trim() || '';
             

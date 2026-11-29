@@ -200,25 +200,109 @@ function parseDates(openCloseStr, details) {
     return { open, close, allotment, listing };
 }
 
-function parseGmp(gmpRaw, maxPrice) {
-    if (!gmpRaw) return { value: 0, percent: 0 };
-    const str = cleanText(gmpRaw).replace(/₹/g, '');
-    if (/tba/i.test(str) || str === '-' || str === '--') {
-        return { value: 0, percent: 0 };
+function findGmpFieldFromRow(rowObj) {
+    if (!rowObj || typeof rowObj !== 'object') return { raw: null, header: '' };
+    if (rowObj.__gmpRaw) {
+        return { raw: rowObj.__gmpRaw, header: rowObj.__gmpHeader || '' };
     }
-    const valMatch = str.match(/([+-]?\d+(?:\.\d+)?)/);
-    const pctMatch = str.match(/\(([+-]?\d+(?:\.\d+)?)\s*%\)/);
-    
-    let val = valMatch ? parseFloat(valMatch[1]) : 0;
-    let pct = pctMatch ? parseFloat(pctMatch[1]) : 0;
-    
-    if (pct === 0 && val > 0 && maxPrice > 0) {
-        pct = parseFloat(((val / maxPrice) * 100).toFixed(2));
+    for (const key of ['UNLISTED PRICE *', 'GMP RUMORS *', 'GMP']) {
+        if (rowObj[key] !== undefined && rowObj[key] !== '') {
+            return { raw: rowObj[key], header: key };
+        }
     }
-    return { value: val, percent: pct };
+    for (const [k, v] of Object.entries(rowObj)) {
+        if (/unlisted\s*price|est\.?\s*listing|gmp/i.test(k) && v !== undefined && v !== '') {
+            return { raw: v, header: k };
+        }
+    }
+    return { raw: null, header: '' };
 }
 
-// Initialize Supabase Client
+function parseGmp(gmpInput, maxPrice, headerHint = '') {
+    let raw = gmpInput;
+    let header = headerHint;
+    if (gmpInput && typeof gmpInput === 'object' && !Array.isArray(gmpInput)) {
+        const found = findGmpFieldFromRow(gmpInput);
+        raw = found.raw;
+        header = found.header || headerHint;
+    }
+    if (!raw) return { value: 0, percent: 0, hasExplicitValue: false };
+
+    const str = cleanText(raw).replace(/₹|,/g, '');
+    if (/tba/i.test(str) || str === '-' || str === '–' || str === '--') {
+        return { value: 0, percent: 0, hasExplicitValue: false };
+    }
+
+    const valMatch = str.match(/([+-]?\d+(?:\.\d+)?)/);
+    if (!valMatch) return { value: 0, percent: 0, hasExplicitValue: false };
+
+    const parsedNum = parseFloat(valMatch[1]);
+    const pctMatch = str.match(/\(?([+-]?\d+(?:\.\d+)?)\s*%\)?/);
+    const sitePct = pctMatch ? parseFloat(pctMatch[1]) : null;
+
+    // Detect whether the column displays Estimated Listing Price (e.g. "UNLISTED PRICE *": ₹828 = 658 + 170)
+    // vs pure GMP delta (e.g. "GMP RUMORS *": ₹170).
+    let isEstimatedListing = /unlisted|est\.?\s*listing/i.test(header) && !/\bgmp\b/i.test(header);
+    if (maxPrice > 0 && sitePct !== null) {
+        const asEstPct = ((parsedNum - maxPrice) / maxPrice) * 100;
+        const asDirectPct = (parsedNum / maxPrice) * 100;
+        if (Math.abs(asEstPct - sitePct) <= 1.5 && Math.abs(asDirectPct - sitePct) > 1.5) {
+            isEstimatedListing = true;
+        } else if (Math.abs(asDirectPct - sitePct) <= 1.5 && Math.abs(asEstPct - sitePct) > 1.5) {
+            isEstimatedListing = false;
+        }
+    }
+
+    if (isEstimatedListing) {
+        if (maxPrice <= 0) {
+            return { value: 0, percent: 0, hasExplicitValue: false };
+        }
+        const gmpVal = Number((parsedNum - maxPrice).toFixed(2));
+        const gmpPct = Number(((gmpVal / maxPrice) * 100).toFixed(2));
+        return { value: gmpVal, percent: gmpPct, hasExplicitValue: true };
+    }
+
+    const gmpPct = sitePct !== null
+        ? sitePct
+        : (parsedNum !== 0 && maxPrice > 0 ? parseFloat(((parsedNum / maxPrice) * 100).toFixed(2)) : 0);
+    return { value: parsedNum, percent: gmpPct, hasExplicitValue: true };
+}
+
+function buildCleanIpoIdentity(rawCompanyCell) {
+    const rawCompanyName = rawCompanyCell ? String(rawCompanyCell).replace(/\\n|\n/g, ' ').trim() : 'Unknown';
+    const lowerRaw = rawCompanyName.toLowerCase();
+
+    let exchangeSuffix = '-mainboard';
+    if (lowerRaw.includes('sme')) {
+        const ex = lowerRaw.includes('nse') ? 'nse' : 'bse';
+        exchangeSuffix = `-${ex}-sme`;
+    }
+
+    const strippedStatus = rawCompanyName
+        .replace(/(closing|closes|open)\s+today/gi, ' ')
+        .replace(/\bpre[-\s]?apply\b/gi, ' ')
+        .replace(/\bawaiting\s+allotment\b/gi, ' ')
+        .replace(/\btentative\b(?:[\s,&-]+(?:\bdates?\b|\bprice\b|\blot\b))*/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const cleanSlug = strippedStatus.toLowerCase()
+        .replace(/\bnew\b/gi, '')
+        .replace(/ltd\.?/gi, '')
+        .replace(/limited/gi, '')
+        .replace(/mainboard/gi, '')
+        .replace(/sme/gi, '')
+        .replace(/bse/gi, '')
+        .replace(/nse/gi, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .trim();
+
+    const id = `${cleanSlug || 'unknown'}${exchangeSuffix}`;
+    const companyName = strippedStatus.split('-')[0].trim() || rawCompanyName.split('-')[0].trim();
+    return { id, companyName, rawCompanyName, lowerRaw };
+}
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 const supabase = createClient(supabaseUrl, supabaseKey);
@@ -254,48 +338,74 @@ async function scrapeIPO() {
     
     try {
         const page = await browser.newPage();
-        
-        console.log("Navigating to https://www.ipopremium.in/ ...");
-        await page.goto('https://www.ipopremium.in/', { waitUntil: 'networkidle2', timeout: 60000 });
-        
-        console.log("Extracting main table data...");
-        const tablesData = await page.evaluate(() => {
-            const tables = Array.from(document.querySelectorAll('table'));
-            if (tables.length === 0) return [];
-            
-            const rows = Array.from(tables[0].querySelectorAll('tr'));
-            const headers = Array.from(rows[0].querySelectorAll('th, td')).map(h => h.innerText.trim());
-            
-            const data = [];
-            for (let i = 1; i < rows.length; i++) {
-                const cells = Array.from(rows[i].querySelectorAll('td'));
-                if (cells.length > 0) {
-                    const rowData = {};
-                    headers.forEach((header, index) => {
-                        rowData[header] = cells[index] ? cells[index].innerText.trim() : "";
-                        if (header.toUpperCase() === 'ACTION' && cells[index]) {
-                            const actionLink = cells[index].querySelector('a, button');
-                            if (actionLink && actionLink.href) {
-                                rowData['action_url'] = actionLink.href;
-                            } else if (actionLink && actionLink.getAttribute('onclick')) {
-                                // Sometimes buttons have window.open('url')
-                                const onclick = actionLink.getAttribute('onclick');
-                                const match = onclick.match(/window\.open\(['"](.*?)['"]/);
-                                if (match) rowData['action_url'] = match[1];
+        await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36');
+
+        const extractFrontPageTable = async () => {
+            await page.waitForSelector('table tbody tr a[href*="/view/ipo/"], table tr td.hm-c-name', { timeout: 20000 }).catch(() => {});
+            return page.evaluate(() => {
+                const tables = Array.from(document.querySelectorAll('table'));
+                if (tables.length === 0) return [];
+
+                const rows = Array.from(tables[0].querySelectorAll('tr'));
+                if (rows.length <= 1) return [];
+                const headers = Array.from(rows[0].querySelectorAll('th, td')).map(h => h.innerText.trim());
+
+                const data = [];
+                for (let i = 1; i < rows.length; i++) {
+                    const cells = Array.from(rows[i].querySelectorAll('td'));
+                    if (cells.length > 0) {
+                        const rowData = {};
+                        headers.forEach((header, index) => {
+                            const cellText = cells[index] ? cells[index].innerText.trim() : "";
+                            rowData[header] = cellText;
+                            if (/unlisted\s*price|est\.?\s*listing|gmp/i.test(header) || (cells[index] && cells[index].classList.contains('hm-c-gmp'))) {
+                                rowData['__gmpRaw'] = cellText;
+                                rowData['__gmpHeader'] = header;
+                            }
+                            if (header.toUpperCase() === 'ACTION' && cells[index]) {
+                                const actionLink = cells[index].querySelector('a, button');
+                                if (actionLink && actionLink.href) {
+                                    rowData['action_url'] = actionLink.href;
+                                } else if (actionLink && actionLink.getAttribute('onclick')) {
+                                    // Sometimes buttons have window.open('url')
+                                    const onclick = actionLink.getAttribute('onclick');
+                                    const match = onclick.match(/window\.open\(['"](.*?)['"]/);
+                                    if (match) rowData['action_url'] = match[1];
+                                }
+                            }
+                        });
+
+                        if (!rowData['__gmpRaw']) {
+                            const gmpCell = rows[i].querySelector('td.hm-c-gmp');
+                            if (gmpCell) {
+                                rowData['__gmpRaw'] = gmpCell.innerText.trim();
                             }
                         }
-                    });
-                    
-                    // Also grab the detailed href link for the second page
-                    const link = rows[i].querySelector('a');
-                    if (link && link.href) {
-                        rowData['detail_url'] = link.href;
+
+                        // Also grab the detailed href link for the second page
+                        const link = rows[i].querySelector('a');
+                        if (link && link.href) {
+                            rowData['detail_url'] = link.href;
+                        }
+                        data.push(rowData);
                     }
-                    data.push(rowData);
                 }
-            }
-            return data;
-        });
+                return data;
+            });
+        };
+
+        console.log("Navigating to https://www.ipopremium.in/ ...");
+        await page.goto('https://www.ipopremium.in/', { waitUntil: 'networkidle2', timeout: 60000 });
+
+        console.log("Extracting main table data...");
+        let tablesData = await extractFrontPageTable();
+        if (tablesData.length === 0) {
+            const pageTitle = await page.title().catch(() => '');
+            console.warn(`[Scraper] Front-page returned 0 rows (title="${pageTitle}"). Retrying after reload...`);
+            await new Promise(r => setTimeout(r, 3000));
+            await page.goto('https://www.ipopremium.in/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+            tablesData = await extractFrontPageTable();
+        }
         
         console.log(`Extracted ${tablesData.length} IPO records from the front page.`);
         
@@ -587,33 +697,8 @@ async function scrapeIPO() {
                     ipo['details']['registrarDetails']['allotmentLink'] = ipo['action_url'];
                 }
 
-                // Use the company name as a unique ID
-                const rawCompanyName = ipo['COMPANY'] ? ipo['COMPANY'].replace(/\\n|\n/g, ' ').trim() : 'Unknown';
-                let cleanName = rawCompanyName.toLowerCase()
-                    .replace(/closing today/gi, '')
-                    .replace(/closes today/gi, '')
-                    .replace(/open today/gi, '')
-                    .replace(/new/gi, '')
-                    .replace(/ltd\.?/gi, '')
-                    .replace(/limited/gi, '')
-                    .replace(/mainboard/gi, '')
-                    .replace(/sme/gi, '')
-                    .replace(/bse/gi, '')
-                    .replace(/nse/gi, '')
-                    .replace(/[^a-z0-9]+/g, '-')
-                    .replace(/-+/g, '-')
-                    .replace(/^-|-$/g, '')
-                    .trim();
-
-                let exchangeSuffix = '-mainboard';
-                const lowerRaw = rawCompanyName.toLowerCase();
-                if (lowerRaw.includes('sme')) {
-                    const ex = lowerRaw.includes('nse') ? 'nse' : 'bse';
-                    exchangeSuffix = `-${ex}-sme`;
-                }
-
-                const id = `${cleanName}${exchangeSuffix}`;
-                const companyName = rawCompanyName.split('-')[0].replace(/(Closing|Open) Today/ig, '').trim();
+                // Use the cleaned company name as a stable unique ID (ignoring transient status chips)
+                const { id, companyName, lowerRaw } = buildCleanIpoIdentity(ipo['COMPANY']);
                 
                 // Fetch existing row — with FUZZY DEDUP fallback using pre-fetched cache
                 let existingData = {};
@@ -705,7 +790,7 @@ async function scrapeIPO() {
                 };
 
                 // GMP & Continuous History: append new timestamped snapshots, never drop history
-                const scrapedGmp = parseGmp(ipo['GMP RUMORS *'] || ipo['GMP'], pricing.maxPrice);
+                const scrapedGmp = parseGmp(ipo, pricing.maxPrice);
                 const existingHistory = Array.isArray(existingData.gmp?.history) 
                     ? existingData.gmp.history 
                     : (Array.isArray(existingData.gmp_history) ? existingData.gmp_history : []);
@@ -716,14 +801,14 @@ async function scrapeIPO() {
                 let currentGmpPercent = existingData.gmp?.percent || 0;
                 let lastGmpUpdated = existingData.gmp?.updated || nowIso;
 
-                if (scrapedGmp.value > 0) {
+                if (scrapedGmp.hasExplicitValue && (scrapedGmp.value !== 0 || currentGmpValue !== 0)) {
                     currentGmpValue = scrapedGmp.value;
                     currentGmpPercent = scrapedGmp.percent;
                     lastGmpUpdated = nowIso;
                     
                     const latestEntry = newHistory.length > 0 ? newHistory[newHistory.length - 1] : null;
                     const isDifferent = !latestEntry || latestEntry.gmp !== currentGmpValue;
-                    if (isDifferent) {
+                    if (isDifferent && (currentGmpValue !== 0 || newHistory.length > 0)) {
                         newHistory.push({
                             gmp: currentGmpValue,
                             price: pricing.maxPrice || 0,
@@ -1004,4 +1089,8 @@ async function scrapeIPO() {
     }
 }
 
-scrapeIPO();
+if (require.main === module) {
+    scrapeIPO();
+}
+
+module.exports = { parseGmp, buildCleanIpoIdentity, findGmpFieldFromRow };
