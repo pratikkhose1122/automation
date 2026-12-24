@@ -1,0 +1,223 @@
+name: Real-Time Live Subscription Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Bypass market-hours and active-IPO pre-flight gate'
+        required: false
+        default: false
+        type: boolean
+      backfill_recent:
+        description: 'Also heal recently closed non-listed IPOs (last 7 days)'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Fallback schedule every 5m across 09:30-18:25 IST (04:00-12:55 UTC), Mon-Fri.
+    # External workflow_dispatch triggers avoid GitHub schedule throttling.
+    - cron: '*/5 4-12 * * 1-5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-live-subscription
+  cancel-in-progress: false
+
+jobs:
+  sync-subscription:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Pre-flight Market Hours & Active IPO Gate
+        id: preflight
+        env:
+          FORCE_RUN: ${{ inputs.force || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const https = require('https');
+
+          const setOutput = (key, val) => {
+            const outFile = process.env.GITHUB_OUTPUT;
+            if (outFile) fs.appendFileSync(outFile, `${key}=${val}\n`);
+          };
+
+          const toIstDay = (raw) => {
+            if (!raw) return '';
+            const dt = new Date(raw);
+            if (Number.isNaN(dt.getTime())) return '';
+            const parts = new Intl.DateTimeFormat('en-US', {
+              timeZone: 'Asia/Kolkata',
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+            }).formatToParts(dt);
+            const m = {};
+            for (const p of parts) m[p.type] = p.value;
+            return (m.year && m.month && m.day) ? `${m.year}-${m.month}-${m.day}` : '';
+          };
+
+          const shiftDay = (dayStr, deltaDays) => {
+            const ms = Date.parse(`${dayStr}T00:00:00.000Z`);
+            return Number.isFinite(ms) ? new Date(ms + deltaDays * 86400000).toISOString().slice(0, 10) : '';
+          };
+
+          const getIstInfo = (now = new Date()) => {
+            const parts = new Intl.DateTimeFormat('en-US', {
+              timeZone: 'Asia/Kolkata',
+              hourCycle: 'h23',
+              weekday: 'short',
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+            }).formatToParts(now);
+
+            const map = {};
+            for (const p of parts) map[p.type] = p.value;
+
+            const hour = parseInt(map.hour, 10);
+            const minute = parseInt(map.minute, 10);
+            const todayIst = `${map.year}-${map.month}-${map.day}`;
+            const yesterdayIst = shiftDay(todayIst, -1);
+            const staleOpenFloor = shiftDay(todayIst, -14);
+
+            return {
+              weekday: map.weekday,
+              minutes: hour * 60 + minute,
+              todayIst,
+              yesterdayIst,
+              staleOpenFloor,
+            };
+          };
+
+          const fetchJson = (url, headers) =>
+            new Promise((resolve, reject) => {
+              const req = https.get(url, { headers, timeout: 6000 }, (res) => {
+                let body = '';
+                res.on('data', (chunk) => { body += chunk; });
+                res.on('end', () => {
+                  if (res.statusCode < 200 || res.statusCode >= 300) {
+                    return reject(new Error(`HTTP ${res.statusCode}: ${body.slice(0, 200)}`));
+                  }
+                  try {
+                    resolve(JSON.parse(body));
+                  } catch (err) {
+                    reject(err);
+                  }
+                });
+              });
+              req.on('error', reject);
+              req.on('timeout', () => {
+                req.destroy(new Error('Supabase pre-flight timeout'));
+              });
+            });
+
+          (async () => {
+            const force = String(process.env.FORCE_RUN || '').toLowerCase() === 'true';
+            if (force) {
+              console.log('[Pre-flight] force=true set — bypassing market hours and active IPO gates.');
+              setOutput('should_run', 'true');
+              return;
+            }
+
+            const ist = getIstInfo();
+            const isWeekday = ist.weekday !== 'Sat' && ist.weekday !== 'Sun';
+            // 09:55 AM - 05:40 PM IST (covers 10:00 AM - 05:30 PM IST with clock/post-close buffer)
+            const inMarketWindow = ist.minutes >= 595 && ist.minutes <= 1060;
+
+            if (!isWeekday || !inMarketWindow) {
+              console.log(
+                `[Pre-flight] Outside Indian IPO subscription hours (${ist.weekday} ${ist.todayIst}, min=${ist.minutes} IST). Skipping.`
+              );
+              setOutput('should_run', 'false');
+              return;
+            }
+
+            const baseUrl = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+            const anonKey = process.env.SUPABASE_ANON_KEY || '';
+            if (!baseUrl || !anonKey) {
+              console.warn('[Pre-flight] Missing SUPABASE_URL or SUPABASE_ANON_KEY; continuing fail-open.');
+              setOutput('should_run', 'true');
+              return;
+            }
+
+            try {
+              const queryUrl =
+                `${baseUrl}/rest/v1/ipos` +
+                `?or=(data->meta->>status.ilike.open,data->dates->>close.gte.${ist.yesterdayIst})` +
+                `&select=id,meta:data->meta,dates:data->dates`;
+              const rows = await fetchJson(queryUrl, {
+                apikey: anonKey,
+                Authorization: `Bearer ${anonKey}`,
+              });
+
+              const active = rows.filter((row) => {
+                const meta = row.meta || {};
+                const dates = row.dates || {};
+                const isPublished = meta.published === true || meta.published === 'true';
+                if (!isPublished) return false;
+                const status = String(meta.status || '').toUpperCase();
+                if (status === 'LISTED') return false;
+                const openDay = toIstDay(dates.open);
+                const closeDay = toIstDay(dates.close);
+                if (openDay && openDay > ist.todayIst) return false;
+                if (status === 'OPEN') {
+                  if (closeDay) return closeDay >= ist.yesterdayIst;
+                  return Boolean(openDay && openDay >= ist.staleOpenFloor);
+                }
+                return (
+                  Boolean(openDay && closeDay) &&
+                  openDay <= ist.todayIst &&
+                  ist.todayIst <= closeDay &&
+                  status !== 'CLOSED'
+                );
+              });
+
+              if (active.length === 0) {
+                console.log(`[Pre-flight] No active OPEN IPOs in Supabase on ${ist.todayIst}. Skipping.`);
+                setOutput('should_run', 'false');
+                return;
+              }
+
+              console.log(
+                `[Pre-flight] ${active.length} active IPO(s) found (${active.map((r) => r.id).join(', ')}). Proceeding.`
+              );
+              setOutput('should_run', 'true');
+            } catch (err) {
+              console.warn(`[Pre-flight] Supabase check failed (${err.message}); continuing fail-open.`);
+              setOutput('should_run', 'true');
+            }
+          })();
+          EOF
+
+      - name: Checkout Repository
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        if: steps.preflight.outputs.should_run == 'true'
+        run: npm install --no-audit --no-fund
+
+      - name: Run Resilient Live Subscription Sync
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BACKFILL_DAYS: ${{ inputs.backfill_recent == true && '7' || '' }}
+        run: node sync-live-subscription.js
