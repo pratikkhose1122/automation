@@ -4,6 +4,15 @@ const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 puppeteer.use(StealthPlugin());
 const { createClient } = require('@supabase/supabase-js');
 const { isFuzzyMatch } = require('./fuzzyMatch');
+const {
+    createFallbackSession,
+    discoverIposFromFallbacks,
+    enrichIpoDetailsFromFallbacks,
+    inferRegistrarFromText,
+    inferRegistrarFromUrl,
+    isCleanAboutText,
+    isCloudflareChallenge,
+} = require('./ipo-detail-sources');
 
 // Helper parsing functions for canonical schema
 function cleanText(v) {
@@ -124,15 +133,24 @@ function parseIssueSize(frontIssue, details) {
     return { totalIssueCr: total, freshIssueCr: fresh, ofsCr: ofs };
 }
 
-function toISODate(dStr) {
+function toISODate(dStr, referenceIso = null) {
     if (!dStr) return null;
     let trimmed = cleanText(dStr);
     if (/tba/i.test(trimmed) || trimmed === '-' || trimmed === '--' || !trimmed) return null;
     // Strip trailing status phrases like "Opens in 3 days", "Closes today", etc.
     trimmed = trimmed.replace(/\b(opens|closes|closing|allotment|listing)\b.*$/i, '').trim();
-    
-    const currentYear = new Date().getFullYear();
+
+    const refDate = referenceIso ? new Date(referenceIso) : null;
+    const hasValidRef = refDate && !isNaN(refDate.getTime()) && refDate.getUTCFullYear() >= 2024;
+    const defaultYear = hasValidRef ? refDate.getUTCFullYear() : new Date().getFullYear();
     const months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+    const applyRollover = (dt, hasExplicitYear) => {
+        if (!hasExplicitYear && hasValidRef && dt.getTime() < refDate.getTime() - 120 * 86400000) {
+            return new Date(Date.UTC(dt.getUTCFullYear() + 1, dt.getUTCMonth(), dt.getUTCDate()));
+        }
+        return dt;
+    };
 
     // Only allow direct new Date() if an explicit 4-digit year >= 2024 is in the string!
     // Without explicit year, new Date('Nov 19') defaults to year 2001 in V8/Node!
@@ -143,33 +161,35 @@ function toISODate(dStr) {
             return directDate.toISOString();
         }
     }
-    
+
     const m1 = trimmed.match(/(\d{1,2})[\s\-\/]+([a-zA-Z]{3,9})(?:[\s\-\/]+(\d{4}))?/);
     if (m1) {
         const day = parseInt(m1[1], 10);
         const mKey = m1[2].substring(0, 3).toLowerCase();
-        const year = m1[3] ? parseInt(m1[3], 10) : currentYear;
+        const hasExplicitYear = Boolean(m1[3]);
+        const year = hasExplicitYear ? parseInt(m1[3], 10) : defaultYear;
         if (months[mKey] !== undefined && day >= 1 && day <= 31) {
-            const dt = new Date(Date.UTC(year, months[mKey], day));
+            const dt = applyRollover(new Date(Date.UTC(year, months[mKey], day)), hasExplicitYear);
             if (!isNaN(dt.getTime())) return dt.toISOString();
         }
     }
-    
+
     const m2 = trimmed.match(/([a-zA-Z]{3,9})[\s\-\/]+(\d{1,2})(?:,?[\s\-\/]+(\d{4}))?/);
     if (m2) {
         const mKey = m2[1].substring(0, 3).toLowerCase();
         const day = parseInt(m2[2], 10);
-        const year = m2[3] ? parseInt(m2[3], 10) : currentYear;
+        const hasExplicitYear = Boolean(m2[3]);
+        const year = hasExplicitYear ? parseInt(m2[3], 10) : defaultYear;
         if (months[mKey] !== undefined && day >= 1 && day <= 31) {
-            const dt = new Date(Date.UTC(year, months[mKey], day));
+            const dt = applyRollover(new Date(Date.UTC(year, months[mKey], day)), hasExplicitYear);
             if (!isNaN(dt.getTime())) return dt.toISOString();
         }
     }
-    
+
     return null;
 }
 
-function parseDates(openCloseStr, details) {
+function parseDates(openCloseStr, details, frontRow = null) {
     let open = null, close = null, allotment = null, listing = null;
     
     if (details) {
@@ -191,9 +211,27 @@ function parseDates(openCloseStr, details) {
                 pOpen += ' ' + monthMatch[1];
             }
             open = open || toISODate(pOpen);
-            close = close || toISODate(pClose);
+            close = close || toISODate(pClose, open);
         } else if (parts.length === 1) {
             open = open || toISODate(parts[0]);
+        }
+    }
+
+    // Fallback to front-page ALLOTMENT and LISTING columns when detail table is empty
+    const refIso = close || open;
+    if (frontRow && typeof frontRow === 'object') {
+        if (!allotment && frontRow['ALLOTMENT']) {
+            const candidate = toISODate(frontRow['ALLOTMENT'], refIso);
+            if (candidate && (!refIso || new Date(candidate) >= new Date(refIso))) {
+                allotment = candidate;
+            }
+        }
+        if (!listing && frontRow['LISTING']) {
+            const listingRef = allotment || refIso;
+            const candidate = toISODate(frontRow['LISTING'], listingRef);
+            if (candidate && (!listingRef || new Date(candidate) >= new Date(listingRef))) {
+                listing = candidate;
+            }
         }
     }
     
@@ -406,20 +444,43 @@ async function scrapeIPO() {
             await page.goto('https://www.ipopremium.in/', { waitUntil: 'domcontentloaded', timeout: 60000 });
             tablesData = await extractFrontPageTable();
         }
-        
-        console.log(`Extracted ${tablesData.length} IPO records from the front page.`);
-        
+
+        const fallbackSession = createFallbackSession();
+        if (tablesData.length === 0) {
+            console.warn('[Scraper] ipopremium.in front page unavailable/empty — activating emergency discovery cascade (IPO360 + InvestorGain)...');
+            tablesData = await discoverIposFromFallbacks(fallbackSession);
+        }
+
+        console.log(`Extracted ${tablesData.length} IPO records for processing.`);
+
         if (tablesData.length > 0) {
-            console.log("Now visiting each IPO's second page for deep details...");
-            
+            console.log("Now enriching IPO records (with Cloudflare circuit-breaker & HTTP fallbacks)...");
+            let consecutiveCfBlocks = 0;
+            let detailCircuitOpen = false;
+
             for (const ipo of tablesData) {
-                if (ipo['detail_url']) {
+                if (ipo['detail_url'] && !detailCircuitOpen) {
                     console.log(`Scraping deep details from: ${ipo['detail_url']}`);
                     try {
-                        await page.goto(ipo['detail_url'], { waitUntil: 'networkidle2', timeout: 60000 });
-                        
-                        // Extract all tables and content from the detail page
-                        const detailData = await page.evaluate(() => {
+                        await page.goto(ipo['detail_url'], { waitUntil: 'networkidle2', timeout: 45000 });
+
+                        const challengeCheck = await page.evaluate(() => ({
+                            title: document.title || '',
+                            h1: document.querySelector('h1')?.innerText?.trim() || '',
+                        }));
+                        const blockedHtml = `<title>${challengeCheck.title}</title><h1>${challengeCheck.h1}</h1>`;
+                        if (isCloudflareChallenge(200, blockedHtml) || /verify you are human|just a moment/i.test(`${challengeCheck.title} ${challengeCheck.h1}`)) {
+                            consecutiveCfBlocks++;
+                            console.warn(`  [CF] ipopremium detail blocked (${consecutiveCfBlocks}/2) at ${ipo['detail_url']} — switching to HTTP fallbacks.`);
+                            if (consecutiveCfBlocks >= 2) {
+                                detailCircuitOpen = true;
+                                console.warn('  [CF] Circuit breaker tripped: skipping remaining ipopremium detail pages and using fast HTTP fallbacks directly.');
+                            }
+                            ipo['detailed_info'] = null;
+                        } else {
+                            consecutiveCfBlocks = 0;
+                            // Extract all tables and content from the detail page
+                            const detailData = await page.evaluate(() => {
                             const details = {};
                             let lotDistribution = null;
                             let reservationBreakdown = null;
@@ -607,19 +668,22 @@ async function scrapeIPO() {
                             for (const el of allElements) {
                                 const headerText = el.innerText.trim();
                                 if (!headerText) continue;
-                                
-                                const parent = el.closest('.card, .section, .tab-pane, div');
+
+                                const parent = el.closest('.card, .section, .tab-pane');
                                 if (parent) {
-                                    const contentText = parent.innerText.replace(headerText, "").trim();
-                                    
-                                    if (headerText.includes("About the Company") || headerText === "About") {
+                                    const paragraphs = Array.from(parent.querySelectorAll('p')).map(p => p.innerText.trim()).filter(Boolean);
+                                    const contentText = (paragraphs.length > 0 ? paragraphs.join('\n\n') : parent.innerText.replace(headerText, '')).trim();
+
+                                    if ((headerText.includes("About the Company") || headerText === "About") && !/total issue size/i.test(contentText)) {
                                         details["About the Company"] = contentText;
                                     }
                                     if (headerText.includes("Strengths")) {
-                                        details["Strengths"] = contentText;
+                                        const list = Array.from(parent.querySelectorAll('li')).map(li => li.innerText.trim()).filter(Boolean);
+                                        details["Strengths"] = list.length > 0 ? list : contentText;
                                     }
                                     if (headerText.includes("Risk Factors") || headerText.includes("Risks")) {
-                                        details["Risk Factors"] = contentText;
+                                        const list = Array.from(parent.querySelectorAll('li')).map(li => li.innerText.trim()).filter(Boolean);
+                                        details["Risk Factors"] = list.length > 0 ? list : contentText;
                                     }
                                 }
                             }
@@ -682,19 +746,24 @@ async function scrapeIPO() {
                             return details;
                         });
                         
-                        // Attach the deep details to the main ipo object
-                        ipo['detailed_info'] = detailData;
+                            // Attach the deep details to the main ipo object
+                            ipo['detailed_info'] = detailData;
+                        }
                         
                     } catch (e) {
                         console.error(`Failed to scrape details for ${ipo['COMPANY']}:`, e.message);
                     }
                 }
                 
-                // Handle Action URL / Allotment Link
+                // Handle Action URL / Allotment Link & infer registrar when present
                 if (ipo['action_url'] && !ipo['action_url'].includes('/bids/create')) {
                     if (!ipo['details']) ipo['details'] = {};
                     if (!ipo['details']['registrarDetails']) ipo['details']['registrarDetails'] = {};
                     ipo['details']['registrarDetails']['allotmentLink'] = ipo['action_url'];
+                    const inferredFromAction = inferRegistrarFromUrl(ipo['action_url']);
+                    if (inferredFromAction) {
+                        ipo._inferredActionRegistrar = inferredFromAction;
+                    }
                 }
 
                 // Use the cleaned company name as a stable unique ID (ignoring transient status chips)
@@ -706,7 +775,13 @@ async function scrapeIPO() {
                 const scrapedLot = parseLot(ipo['LOT'], ipo.detailed_info);
                 const scrapedFaceValue = parseFaceValue(ipo.detailed_info);
                 const scrapedIssue = parseIssueSize(ipo['ISSUE SIZE'], ipo.detailed_info);
-                const scrapedDates = parseDates(ipo['OPEN – CLOSE'], ipo.detailed_info);
+                const scrapedDates = parseDates(ipo['OPEN – CLOSE'], ipo.detailed_info, ipo);
+                if (ipo.dates) {
+                    scrapedDates.open = scrapedDates.open || ipo.dates.open || null;
+                    scrapedDates.close = scrapedDates.close || ipo.dates.close || null;
+                    scrapedDates.allotment = scrapedDates.allotment || ipo.dates.allotment || null;
+                    scrapedDates.listing = scrapedDates.listing || ipo.dates.listing || null;
+                }
                 
                 // Fetch existing row — with FUZZY DEDUP fallback using pre-fetched cache
                 let existingData = {};
@@ -747,14 +822,16 @@ async function scrapeIPO() {
                     console.error(`Warning: could not resolve existing row for dedup: ${e.message}`);
                 }
 
-                const existingLogoUrl = (existingData.basic && existingData.basic.logoUrl) || 
+                const existingLogoUrl = (existingData.basic && existingData.basic.logoUrl) ||
                                         (existingData.detailed_info && existingData.detailed_info.logo_url) || null;
-                                        
-                const newlyExtractedLogo = ipo.detailed_info && ipo.detailed_info.logo_url ? ipo.detailed_info.logo_url : null;
-                const finalLogoUrl = newlyExtractedLogo || existingLogoUrl;
+
+                const newlyExtractedLogo = (ipo.detailed_info && ipo.detailed_info.logo_url)
+                    || ipo._fallbackSeed?.logoUrl
+                    || null;
+                let finalLogoUrl = newlyExtractedLogo || existingLogoUrl;
 
                 // Pricing: never downgrade non-zero values to 0
-                const pricing = {
+                let pricing = {
                     minPrice: scrapedPricing.minPrice || existingData.pricing?.minPrice || 0,
                     maxPrice: scrapedPricing.maxPrice || existingData.pricing?.maxPrice || 0,
                     lotSize: scrapedLot || existingData.pricing?.lotSize || 0,
@@ -770,7 +847,7 @@ async function scrapeIPO() {
                 if (finalClose && new Date(finalClose).getFullYear() < 2024) {
                     finalClose = new Date(new Date(finalClose).setFullYear(new Date().getFullYear())).toISOString();
                 }
-                const dates = {
+                let dates = {
                     open: finalOpen,
                     close: finalClose,
                     allotment: scrapedDates.allotment || existingData.dates?.allotment || null,
@@ -782,7 +859,7 @@ async function scrapeIPO() {
                 if (!resolvedTotal && existingData.issue?.totalIssueCr && existingData.issue.totalIssueCr < 50000) {
                     resolvedTotal = existingData.issue.totalIssueCr;
                 }
-                const issue = {
+                let issue = {
                     totalIssueCr: resolvedTotal,
                     freshIssueCr: scrapedIssue.freshIssueCr || existingData.issue?.freshIssueCr || 0,
                     ofsCr: scrapedIssue.ofsCr || existingData.issue?.ofsCr || 0,
@@ -845,7 +922,19 @@ async function scrapeIPO() {
                     }
                 }
 
-                const basic = {
+                const parsedRegFromDetail = ipo.detailed_info?.['Registrar'] ? inferRegistrarFromText(ipo.detailed_info['Registrar']) : null;
+                const actionReg = ipo._inferredActionRegistrar || null;
+                const resolvedRegistrarName = existingData.basic?.registrar
+                    || parsedRegFromDetail?.registrar
+                    || actionReg?.registrar
+                    || ipo.detailed_info?.['Registrar']
+                    || null;
+                const resolvedRegistrarId = existingData.basic?.registrarId
+                    || parsedRegFromDetail?.registrarId
+                    || actionReg?.registrarId
+                    || null;
+
+                let basic = {
                     ...(existingData.basic || {}),
                     name: existingData.basic?.name || companyName,
                     symbol: existingData.basic?.symbol || nseSymbol || bseCode || (companyName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toUpperCase()),
@@ -853,7 +942,8 @@ async function scrapeIPO() {
                     bseCode: bseCode || existingData.basic?.bseCode || '',
                     category: existingData.basic?.category || (isSME ? 'SME' : 'Mainboard'),
                     logoUrl: finalLogoUrl,
-                    registrar: existingData.basic?.registrar || ipo.detailed_info?.['Registrar'] || null,
+                    registrar: resolvedRegistrarName,
+                    ...(resolvedRegistrarId ? { registrarId: resolvedRegistrarId } : {}),
                 };
 
                 // Reservation: populate from newly scraped breakdown if available, else preserve existing
@@ -896,20 +986,74 @@ async function scrapeIPO() {
                 }
 
                 // Details & Lot Distribution: NEVER discard existing details!
-                const details = {
+                let details = {
                     ...(existingData.details || {}),
                     ...(ipo.details || {}),
+                    registrarDetails: {
+                        ...(existingData.details?.registrarDetails || {}),
+                        ...(parsedRegFromDetail ? {
+                            name: parsedRegFromDetail.displayName,
+                            website: parsedRegFromDetail.website,
+                        } : {}),
+                        ...(actionReg ? {
+                            name: actionReg.displayName,
+                            website: actionReg.website,
+                        } : {}),
+                        ...(ipo.details?.registrarDetails || {}),
+                    },
                 };
                 if (ipo.detailed_info) {
-                    if (ipo.detailed_info['About the Company']) details.about = ipo.detailed_info['About the Company'];
-                    if (ipo.detailed_info['Strengths']) details.strengths = ipo.detailed_info['Strengths'];
-                    if (ipo.detailed_info['Risk Factors']) details.risks = ipo.detailed_info['Risk Factors'];
+                    if (isCleanAboutText(ipo.detailed_info['About the Company'])) {
+                        details.about = ipo.detailed_info['About the Company'];
+                    } else if (!isCleanAboutText(details.about)) {
+                        details.about = '';
+                    }
+                    if (Array.isArray(ipo.detailed_info['Strengths']) && ipo.detailed_info['Strengths'].length > 0) {
+                        details.strengths = ipo.detailed_info['Strengths'];
+                    }
+                    if (Array.isArray(ipo.detailed_info['Risk Factors']) && ipo.detailed_info['Risk Factors'].length > 0) {
+                        details.risks = ipo.detailed_info['Risk Factors'];
+                    }
                     if (ipo.detailed_info.lotDistribution) {
                         details.lotDistribution = {
                             ...(details.lotDistribution || {}),
                             ...ipo.detailed_info.lotDistribution
                         };
                     }
+                } else if (!isCleanAboutText(details.about)) {
+                    details.about = '';
+                }
+
+                // Multi-source HTTP detail & logo enrichment (assets.ipopremium CDN -> IPO360 -> IPO Ji -> InvestorGain)
+                try {
+                    const enriched = await enrichIpoDetailsFromFallbacks(
+                        {
+                            companyName,
+                            boardGroup: isSME ? 'sme' : 'mainboard',
+                            detailUrl: ipo.detail_url || null,
+                            basic,
+                            pricing,
+                            issue,
+                            dates,
+                            reservation,
+                            details,
+                        },
+                        fallbackSession
+                    );
+                    if (enriched) {
+                        basic = enriched.basic || basic;
+                        pricing = enriched.pricing || pricing;
+                        issue = enriched.issue || issue;
+                        dates = enriched.dates || dates;
+                        reservation = enriched.reservation || reservation;
+                        details = enriched.details || details;
+                        finalLogoUrl = basic.logoUrl || finalLogoUrl;
+                        if (Array.isArray(enriched.sourcesUsed) && enriched.sourcesUsed.length > 0) {
+                            console.log(`  [FallbackEnrich] "${companyName}" filled via: ${enriched.sourcesUsed.join(', ')}`);
+                        }
+                    }
+                } catch (enrichErr) {
+                    console.warn(`  [FallbackEnrich] Warning for "${companyName}": ${enrichErr.message}`);
                 }
 
                 // Listing: capture debut prices from scraped listing table, preserve existing CMP & fields
@@ -1036,10 +1180,19 @@ async function scrapeIPO() {
                     };
                 }
 
+                // Clean legacy placeholder keys before upsert & keep strengthFactors/riskFactors synced
+                const { _fallbackSeed, _inferredActionRegistrar, ...cleanIpoRaw } = ipo;
+                const strengthFactors = Array.isArray(details.strengths) && details.strengths.length > 0
+                    ? details.strengths
+                    : (Array.isArray(existingData.strengthFactors) ? existingData.strengthFactors : []);
+                const riskFactors = Array.isArray(details.risks) && details.risks.length > 0
+                    ? details.risks
+                    : (Array.isArray(existingData.riskFactors) ? existingData.riskFactors : []);
+
                 // Complete canonical object merged with existingData and newly scraped fields
                 const finalData = {
                     ...existingData,     // 1. Preserves existing fields
-                    ...ipo,              // 2. Contains scraped fields
+                    ...cleanIpoRaw,      // 2. Contains scraped fields
                     id: resolvedId,
                     basic,
                     pricing,
@@ -1049,6 +1202,8 @@ async function scrapeIPO() {
                     gmp_history: newHistory,
                     reservation,
                     details,
+                    strengthFactors,
+                    riskFactors,
                     listing,
                     subscription,
                     meta,
@@ -1093,4 +1248,4 @@ if (require.main === module) {
     scrapeIPO();
 }
 
-module.exports = { parseGmp, buildCleanIpoIdentity, findGmpFieldFromRow };
+module.exports = { parseGmp, buildCleanIpoIdentity, findGmpFieldFromRow, toISODate, parseDates };
