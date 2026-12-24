@@ -385,8 +385,16 @@ function mergeSubscriptionData(existingSubInput, primarySub, fallbackSub, option
         if (shareholder === null && fallbackSum.shareholder > 0) shareholder = fallbackSum.shareholder;
     }
 
+    const hasTotalRow = (amt) => Boolean(amt?.rows?.some((r) => String(r.category || '').toLowerCase() === 'total'));
     const byShares = primarySub?.byShares || cleanOrPreferShares(existingSub.byShares, fallbackSub?.byShares, total);
-    const byAmount = cleanPrimaryAmount || cleanExistingAmount || fallbackSub?.byAmount || null;
+    const byAmount =
+        cleanPrimaryAmount ||
+        (cleanExistingAmount && (hasTotalRow(cleanExistingAmount) || !hasTotalRow(fallbackSub?.byAmount))
+            ? cleanExistingAmount
+            : null) ||
+        fallbackSub?.byAmount ||
+        cleanExistingAmount ||
+        null;
     const byApplications = primarySub?.byApplications || existingSub.byApplications || fallbackSub?.byApplications || null;
     const dayWise = fallbackSub?.dayWise || existingSub.dayWise || null;
 

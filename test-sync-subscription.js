@@ -227,6 +227,15 @@ async function runTests() {
     const synthTot = igNoTotalParsed.byAmount.rows.find((r) => r.category === 'Total');
     assert(synthTot && synthTot.times > 1.2 && synthTot.offered > 400, 'Missing Total row in amount table must be synthesized');
 
+    // Existing byAmount lacking Total row upgrades cleanly when fallback has synthesized Total
+    const upgradedAmount = mergeSubscriptionData(
+        { total: 1.3, byAmount: { rows: [{ category: 'HNIs', offered: 188.8, appliedOrDemand: 152.49, times: 0.81 }] } },
+        null,
+        { summary: { total: 1.3 }, byAmount: igNoTotalParsed.byAmount }
+    );
+    assert.strictEqual(upgradedAmount.byAmount.rows.length, 3);
+    assert.strictEqual(upgradedAmount.byAmount.rows.find((r) => r.category === 'Total').times, 1.29);
+
     const jiDetail = parseIpoJiSubDetailHtml(FIXTURE_IPOJI_SUPREET);
     assert.strictEqual(jiDetail.dayWise.find((r) => r.category === 'Retail')['DAY 3'], 20.07);
     assert.strictEqual(jiDetail.byApplications.retail.reserved, 93897);
